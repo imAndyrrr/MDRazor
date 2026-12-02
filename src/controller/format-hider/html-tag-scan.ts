@@ -42,6 +42,19 @@ export interface HtmlTagMatch extends DocRange {
 	isClose: boolean;
 }
 
+/** HTML 源码中单个可见字符到文档区间的映射 */
+export interface RawCharSpan extends DocRange {
+	ch: string;
+}
+
+/** 单个 `.cm-html-embed` 对应的外层 HTML 区间与内部可见字符序列 */
+export interface HtmlEmbedTextMap {
+	tagName: string;
+	openTagEnd: number;
+	widgetEnd: number | null;
+	rawChars: RawCharSpan[];
+}
+
 /**
  * 常见 HTML void（自闭合且规范上无闭标签）元素集合。
  * 此类标签本身无闭标签，绝不应参与成对隐藏。
@@ -428,4 +441,189 @@ function overlapsFrom(
 		if (r.to > from) return true;
 	}
 	return false;
+}
+
+const OUTER_OPEN_TAG_START_RE = /^<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s>/])/;
+const INNER_TAG_START_RE = /^<(\/?)([a-zA-Z][a-zA-Z0-9-]*)(?=[\s>/])/;
+const HTML_ENTITY_RE = /^&(?:#(\d+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));/;
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+	amp: '&',
+	lt: '<',
+	gt: '>',
+	quot: '"',
+	apos: "'",
+	nbsp: '\u00a0',
+};
+
+/** 扫描从 `<` 开始的 HTML 标签结束位置（`>` 后一位），跳过引号属性值内的 `>` */
+function scanHtmlTagEnd(str: string, start: number): number {
+	let quote: string | null = null;
+	for (let i = start + 1; i < str.length; i++) {
+		const ch = str[i]!;
+		if (quote !== null) {
+			if (ch === quote) quote = null;
+		} else if (ch === '"' || ch === "'") {
+			quote = ch;
+		} else if (ch === '>') {
+			return i + 1;
+		}
+	}
+	return -1;
+}
+
+/** 解码常见命名及十进制/十六进制数字 HTML 实体；未识别时原样返回 */
+function decodeHtmlEntity(entity: string): string {
+	const m = HTML_ENTITY_RE.exec(entity);
+	if (!m) return entity;
+	if (m[1] !== undefined) {
+		const cp = Number.parseInt(m[1], 10);
+		return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+	}
+	if (m[2] !== undefined) {
+		const cp = Number.parseInt(m[2], 16);
+		return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+	}
+	const named = NAMED_HTML_ENTITIES[m[3]!];
+	return named !== undefined ? named : entity;
+}
+
+/**
+ * 提取从 `widgetStart` 开始的 HTML embed 结构及其内部可见字符与文档偏移的映射表。
+ *
+ * 跳过外层开标签、任意嵌套子标签（含属性引号内的 `>`）、HTML 注释，并对常见实体
+ * （如 `&gt;`、`&amp;`）做可见字符还原（整个实体映射到对应文档区间），从而把渲染后
+ * DOM 的可见文本精确对应回原始 Markdown/HTML 源码中的真实字符边界，避免光标落入
+ * 嵌套子标签内部。
+ */
+export function extractRawHtmlTextMap(docStr: string, widgetStart: number): HtmlEmbedTextMap | null {
+	if (widgetStart < 0 || widgetStart >= docStr.length || docStr[widgetStart] !== '<') {
+		return null;
+	}
+	const outerMatch = OUTER_OPEN_TAG_START_RE.exec(docStr.slice(widgetStart));
+	if (!outerMatch) return null;
+
+	const tagName = outerMatch[1]!;
+	const outerTagLower = tagName.toLowerCase();
+	const openTagEnd = scanHtmlTagEnd(docStr, widgetStart);
+	if (openTagEnd === -1) return null;
+
+	const openTagSlice = docStr.slice(widgetStart, openTagEnd);
+	if (/\/\s*>$/.test(openTagSlice) || HTML_VOID_TAGS.has(outerTagLower)) {
+		return { tagName, openTagEnd, widgetEnd: openTagEnd, rawChars: [] };
+	}
+
+	const rawChars: RawCharSpan[] = [];
+	let pos = openTagEnd;
+	let depth = 1;
+
+	while (pos < docStr.length) {
+		const ch = docStr[pos]!;
+		if (ch === '<') {
+			if (docStr.startsWith('<!--', pos)) {
+				const commentEnd = docStr.indexOf('-->', pos + 4);
+				if (commentEnd === -1) {
+					return { tagName, openTagEnd, widgetEnd: null, rawChars };
+				}
+				pos = commentEnd + 3;
+				continue;
+			}
+			const tagMatch = INNER_TAG_START_RE.exec(docStr.slice(pos));
+			if (tagMatch) {
+				const tagEnd = scanHtmlTagEnd(docStr, pos);
+				if (tagEnd === -1) {
+					return { tagName, openTagEnd, widgetEnd: null, rawChars };
+				}
+				const isClose = tagMatch[1] === '/';
+				const innerNameLower = tagMatch[2]!.toLowerCase();
+				if (innerNameLower === outerTagLower) {
+					if (isClose) {
+						depth--;
+						if (depth === 0) {
+							return { tagName, openTagEnd, widgetEnd: tagEnd, rawChars };
+						}
+					} else {
+						const innerSlice = docStr.slice(pos, tagEnd);
+						if (!/\/\s*>$/.test(innerSlice) && !HTML_VOID_TAGS.has(innerNameLower)) {
+							depth++;
+						}
+					}
+				}
+				pos = tagEnd;
+				continue;
+			}
+		} else if (ch === '&') {
+			const entityMatch = HTML_ENTITY_RE.exec(docStr.slice(pos));
+			if (entityMatch) {
+				const rawEntity = entityMatch[0];
+				const decoded = decodeHtmlEntity(rawEntity);
+				const entityEnd = pos + rawEntity.length;
+				for (let i = 0; i < decoded.length; i++) {
+					rawChars.push({ ch: decoded[i]!, from: pos, to: entityEnd });
+				}
+				pos = entityEnd;
+				continue;
+			}
+		}
+
+		rawChars.push({ ch, from: pos, to: pos + 1 });
+		pos++;
+	}
+
+	return { tagName, openTagEnd, widgetEnd: null, rawChars };
+}
+
+/**
+ * 将渲染 DOM 文本逐字对齐到 `rawChars` 的源码区间。
+ *
+ * 处理渲染器对空白折叠以及第三方插件在 DOM 中注入额外文本字符（如图标/标记）的情况，
+ * 保证每个 DOM 字符都映射到安全的源码位置（绝不落入被跳过的 HTML 标签源码内部）。
+ */
+export function alignVisibleCharsToRaw(
+	domText: string,
+	rawChars: readonly RawCharSpan[],
+	fallbackPos: number,
+): DocRange[] {
+	const result: DocRange[] = [];
+	const isWs = (c: string): boolean => /\s/.test(c);
+	const boundaryAt = (rawIdx: number): number => {
+		if (rawIdx < rawChars.length) return rawChars[rawIdx]!.from;
+		if (rawChars.length > 0) return rawChars[rawChars.length - 1]!.to;
+		return fallbackPos;
+	};
+
+	let ri = 0;
+	for (let di = 0; di < domText.length; di++) {
+		const dc = domText[di]!;
+		if (ri < rawChars.length && dc === rawChars[ri]!.ch) {
+			result.push({ from: rawChars[ri]!.from, to: rawChars[ri]!.to });
+			ri++;
+			continue;
+		}
+		if (ri < rawChars.length && isWs(dc) && isWs(rawChars[ri]!.ch)) {
+			const from = rawChars[ri]!.from;
+			let to = rawChars[ri]!.to;
+			while (ri < rawChars.length && isWs(rawChars[ri]!.ch)) {
+				to = rawChars[ri]!.to;
+				ri++;
+			}
+			result.push({ from, to });
+			continue;
+		}
+		let matchedIdx = -1;
+		const lookaheadLimit = Math.min(rawChars.length, ri + 16);
+		for (let k = ri + 1; k < lookaheadLimit; k++) {
+			if (rawChars[k]!.ch === dc) {
+				matchedIdx = k;
+				break;
+			}
+		}
+		if (matchedIdx !== -1) {
+			result.push({ from: rawChars[matchedIdx]!.from, to: rawChars[matchedIdx]!.to });
+			ri = matchedIdx + 1;
+		} else {
+			const boundary = boundaryAt(ri);
+			result.push({ from: boundary, to: boundary });
+		}
+	}
+	return result;
 }

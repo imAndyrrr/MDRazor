@@ -275,12 +275,17 @@ div.nav-folder-title {
  * 矩形会导致 CodeMirror 6 内部 posAndSideAtCoords / scanTile 二分查找错位，
  * 使得用户在激活行点击正文文字时光标错误跳入前置标签首个 < 之后。
  * display: none 确保 clientRects 为空，光标能够 100% 精准定位到正文字间；
- * 配合 :has(> .mdrazor-html-tag-hidden) 同时消除父级 span 的空占位。
+ * 对包含隐藏标记的父级 span 使用 display: contents，使其在子节点全隐藏时
+ * 不产生任何布局盒与空占位，同时当紧邻两个标签（如 `<span><a ...>`）被
+ * CM6 合并在同一个 bracket token 中且仅其中一个展开时，同一父级 span
+ * 内的可见字符（如 `>`）仍可正常显示并继承语法着色。
  * 光标移入标签代码内部时由 revealCaretRanges 动态撤销该装饰，源码正常呈现。
  */
-.markdown-source-view.mod-cm6 .mdrazor-html-tag-hidden,
-.markdown-source-view.mod-cm6 span:has(> .mdrazor-html-tag-hidden) {
+.markdown-source-view.mod-cm6 .mdrazor-html-tag-hidden {
 	display: none !important;
+}
+.markdown-source-view.mod-cm6 span:has(> .mdrazor-html-tag-hidden) {
+	display: contents !important;
 }
 
 /* ── 符号边界提示 ── */

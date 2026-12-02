@@ -25,6 +25,26 @@
 import { EditorView, ViewPlugin } from '@codemirror/view';
 import { EditorSelection, type Extension } from '@codemirror/state';
 import { formattingConfig } from './format-hider';
+import { alignVisibleCharsToRaw, extractRawHtmlTextMap } from './html-tag-scan';
+
+/** 嵌套在行内 .cm-html-embed 内的交互元素：点击时直接放行，交给 Obsidian / 浏览器原生处理 */
+const EMBED_INTERACTIVE_SELECTOR =
+	'a[href], a.internal-link, a.external-link, a.tag, a.footnote-link, [data-href], button, input, select, textarea, summary, label, [role="button"], [role="link"]';
+
+/**
+ * 判断节点是否完全由隐藏 HTML 标签构成（不包含任何位于隐藏标记之外的可见内容）。
+ * 防止混合尖括号节点（如 `>` 可见而相邻 `<` 隐藏）被误判为整节点隐藏。
+ */
+function isHiddenTagNode(node: Node): boolean {
+	if (node.nodeType === Node.TEXT_NODE) {
+		return !node.nodeValue || node.nodeValue.length === 0;
+	}
+	if (node.nodeType !== Node.ELEMENT_NODE) return false;
+	const el = node as HTMLElement;
+	if (el.classList.contains('mdrazor-html-tag-hidden')) return true;
+	if (el.querySelector('.mdrazor-html-tag-hidden') === null) return false;
+	return Array.from(el.childNodes).every((child) => isHiddenTagNode(child));
+}
 
 /**
  * 拖选跟踪上下文：
@@ -220,15 +240,6 @@ function resolveDocPosFromPoint(view: EditorView, clientX: number, clientY: numb
 			// 检查该行末尾是否有成对 HTML 标签
 			const closeMatch = line.text.match(/<\/[a-zA-Z][a-zA-Z0-9-]*\s*>$/);
 			if (closeMatch && closeMatch.index !== undefined) {
-				// 查找最后一个可见内容节点
-				const isHiddenTagNode = (node: Node): boolean => {
-					if (node.nodeType !== Node.ELEMENT_NODE) return false;
-					const el = node as HTMLElement;
-					return (
-						el.classList.contains('mdrazor-html-tag-hidden') ||
-						el.querySelector('.mdrazor-html-tag-hidden') !== null
-					);
-				};
 				const children = Array.from(lineEl.childNodes);
 				let lastVisibleChild: Node | null = null;
 				for (let i = children.length - 1; i >= 0; i--) {
@@ -274,31 +285,36 @@ function resolveDocPosFromPoint(view: EditorView, clientX: number, clientY: numb
 }
 
 /**
- * 计算 (clientX, clientY) 在特定 .cm-html-embed 内的精确文档位置
+ * 计算 (clientX, clientY) 在特定 .cm-html-embed 内的精确文档位置（支持嵌套 HTML 标签与实体）。
  */
-function calculatePosInEmbed(view: EditorView, embedEl: HTMLElement, clientX: number, clientY: number): number {
+export function calculatePosInEmbed(view: EditorView, embedEl: HTMLElement, clientX: number, clientY: number): number {
 	const widgetStart = view.posAtDOM(embedEl, 0);
 	const docText = view.state.doc.toString();
 	if (widgetStart < 0 || widgetStart >= docText.length) {
 		return widgetStart;
 	}
 
-	const openTagMatch = docText.slice(widgetStart).match(/^<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>/);
-	if (!openTagMatch) return widgetStart;
+	const embedMap = extractRawHtmlTextMap(docText, widgetStart);
+	if (!embedMap) return widgetStart;
 
-	const tagName = openTagMatch[1]!;
-	const openTagLen = openTagMatch[0].length;
 	const doc = embedEl.ownerDocument;
-
 	const walker = doc.createTreeWalker(embedEl, NodeFilter.SHOW_TEXT);
 	const textNodes: Node[] = [];
 	for (let n = walker.nextNode(); n; n = walker.nextNode()) {
 		textNodes.push(n);
 	}
 
+	const domText = textNodes.map((n) => n.nodeValue || '').join('');
+	if (domText.length === 0) {
+		return embedMap.openTagEnd;
+	}
+
+	const aligned = alignVisibleCharsToRaw(domText, embedMap.rawChars, embedMap.openTagEnd);
+
 	interface CharMetric {
-		char: string;
 		offsetInEmbed: number;
+		docFrom: number;
+		docTo: number;
 		left: number;
 		right: number;
 		midX: number;
@@ -311,13 +327,16 @@ function calculatePosInEmbed(view: EditorView, embedEl: HTMLElement, clientX: nu
 	for (const tn of textNodes) {
 		const val = tn.nodeValue || '';
 		for (let i = 0; i < val.length; i++) {
+			const idx = cumulativeOffset + i;
+			const span = aligned[idx]!;
 			const r = doc.createRange();
 			r.setStart(tn, i);
 			r.setEnd(tn, i + 1);
 			const box = r.getBoundingClientRect();
 			charMetrics.push({
-				char: val[i]!,
-				offsetInEmbed: cumulativeOffset + i,
+				offsetInEmbed: idx,
+				docFrom: span.from,
+				docTo: span.to,
 				left: box.left,
 				right: box.right,
 				midX: (box.left + box.right) / 2,
@@ -328,12 +347,8 @@ function calculatePosInEmbed(view: EditorView, embedEl: HTMLElement, clientX: nu
 		cumulativeOffset += val.length;
 	}
 
-	const closeTagRe = new RegExp('</' + tagName + '\\s*>', 'i');
-	const docRest = docText.slice(widgetStart);
-	const closeTagMatch = docRest.match(closeTagRe);
-
 	if (charMetrics.length === 0) {
-		return widgetStart + openTagLen;
+		return embedMap.openTagEnd;
 	}
 
 	const rowMetrics = charMetrics.filter((m) => clientY >= m.top - 3 && clientY <= m.bottom + 3);
@@ -342,27 +357,27 @@ function calculatePosInEmbed(view: EditorView, embedEl: HTMLElement, clientX: nu
 	const firstMetric = activeMetrics[0]!;
 
 	if (clientX >= lastMetric.midX) {
-		if (lastMetric.offsetInEmbed === charMetrics.length - 1 && closeTagMatch && closeTagMatch.index !== undefined) {
-			return widgetStart + closeTagMatch.index + closeTagMatch[0].length;
+		if (lastMetric.offsetInEmbed === charMetrics.length - 1 && embedMap.widgetEnd !== null) {
+			return embedMap.widgetEnd;
 		}
-		return widgetStart + openTagLen + lastMetric.offsetInEmbed + 1;
+		return lastMetric.docTo;
 	} else if (clientX <= firstMetric.midX) {
 		if (firstMetric.offsetInEmbed === 0) {
 			return widgetStart;
 		}
-		return widgetStart + openTagLen + firstMetric.offsetInEmbed;
+		return firstMetric.docFrom;
 	} else {
 		for (let i = 0; i < activeMetrics.length; i++) {
 			const m = activeMetrics[i]!;
 			if (clientX >= m.left && clientX <= m.right) {
-				return widgetStart + openTagLen + (clientX >= m.midX ? m.offsetInEmbed + 1 : m.offsetInEmbed);
+				return clientX >= m.midX ? m.docTo : m.docFrom;
 			} else if (i < activeMetrics.length - 1 && clientX > m.right && clientX < activeMetrics[i + 1]!.left) {
-				return widgetStart + openTagLen + m.offsetInEmbed + 1;
+				return m.docTo;
 			}
 		}
 	}
 
-	return widgetStart + openTagLen;
+	return embedMap.openTagEnd;
 }
 
 /**
@@ -437,16 +452,6 @@ function handleEmbedMouseDown(event: MouseEvent, view: EditorView): boolean {
 					if (closeMatch && closeMatch.index !== undefined) {
 						const lineRect = lineEl.getBoundingClientRect();
 
-						// 辅助函数：判断节点是否属于隐藏的 HTML 标签标记
-						const isHiddenTagNode = (node: Node): boolean => {
-							if (node.nodeType !== Node.ELEMENT_NODE) return false;
-							const el = node as HTMLElement;
-							return (
-								el.classList.contains('mdrazor-html-tag-hidden') ||
-								el.querySelector('.mdrazor-html-tag-hidden') !== null
-							);
-						};
-
 						// 从后往前查找行内最后一个可见的内容节点（跳过末尾所有隐藏的 HTML 标签）
 						let lastVisibleChild: Node | null = null;
 						const children = Array.from(lineEl.childNodes);
@@ -516,30 +521,26 @@ function handleEmbedMouseDown(event: MouseEvent, view: EditorView): boolean {
 		return false;
 	}
 
+	// 内嵌交互链接或控件（如 <a class="internal-link">、<a href="...">、按钮等）：
+	// 放行 mousedown 与 click，让 Obsidian / 浏览器原生完成跳转或交互。
+	const interactive = target.closest(EMBED_INTERACTIVE_SELECTOR);
+	if (interactive && embedEl.contains(interactive)) {
+		return false;
+	}
+
 	const widgetStart = view.posAtDOM(embedEl, 0);
 	const docText = view.state.doc.toString();
 	if (widgetStart < 0 || widgetStart >= docText.length) {
 		return false;
 	}
 
-	// 探测该 embed 起始处的开标签
-	const openTagMatch = docText.slice(widgetStart).match(/^<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>/);
-	if (!openTagMatch) {
-		return false;
+	const embedMap = extractRawHtmlTextMap(docText, widgetStart);
+	if (!embedMap || !isTagTypeHidden(embedMap.tagName)) {
+		return false; // 无法解析或当前未开启该标签隐藏，放行给 Obsidian 原生处理
 	}
-
-	const tagName = openTagMatch[1]!;
-	if (!isTagTypeHidden(tagName)) {
-		return false; // 当前未开启该标签隐藏，放行给 Obsidian 原生处理
-	}
-
-	// 计算该成对 HTML 在文档中的对应闭标签
-	const closeTagRe = new RegExp('</' + tagName + '\\s*>', 'i');
-	const docRest = docText.slice(widgetStart);
-	const closeTagMatch = docRest.match(closeTagRe);
 
 	const targetPos = calculatePosInEmbed(view, embedEl, clickX, clickY);
-	const isAtEnd = !!(closeTagMatch && closeTagMatch.index !== undefined && targetPos === widgetStart + closeTagMatch.index + closeTagMatch[0].length);
+	const isAtEnd = embedMap.widgetEnd !== null && targetPos === embedMap.widgetEnd;
 
 	if (targetPos < 0 || targetPos > view.state.doc.length) {
 		return false;

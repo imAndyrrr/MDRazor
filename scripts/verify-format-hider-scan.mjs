@@ -38,7 +38,7 @@ await esbuild.build({
 	logLevel: 'warning',
 });
 
-const { collectFenceRanges, collectHtmlBlockRanges, collectPairedHtmlTags, collectPairedOtherHtmlTags } = await import(pathToFileURL(outfile).href);
+const { collectFenceRanges, collectHtmlBlockRanges, collectPairedHtmlTags, collectPairedOtherHtmlTags, extractRawHtmlTextMap, alignVisibleCharsToRaw } = await import(pathToFileURL(outfile).href);
 
 // ── 参照实现（改写前的原样抄录，仅用于差分对照）─────────────────────────
 
@@ -400,6 +400,47 @@ console.log('⑥ collectHtmlBlockRanges HTML 渲染块排除语义');
 		collectPairedOtherHtmlTags(src, allExclusions).map((r) => src.slice(r.from, r.to)),
 		['<b>', '</b>'],
 	);
+}
+
+/* ═══ ⑦ extractRawHtmlTextMap & alignVisibleCharsToRaw 嵌套 HTML 偏移映射 ═══ */
+
+console.log('⑦ extractRawHtmlTextMap & alignVisibleCharsToRaw 嵌套 HTML 偏移映射');
+{
+	const nested = '<u>标注<span><a class="internal-link data-link-icon" href="SelfWiki：基本原则#^7fe184" aria-label="SelfWiki：基本原则 &gt; ^7fe184">外部来源</a></span>使用脚注</u>';
+	const m1 = extractRawHtmlTextMap(nested, 0);
+	check('用户嵌套链接：tagName=u 且 widgetEnd=全文长度', [m1?.tagName, m1?.openTagEnd, m1?.widgetEnd], ['u', 3, nested.length]);
+	const rawText1 = (m1?.rawChars ?? []).map((c) => c.ch).join('');
+	check('用户嵌套链接：提取纯可见文本', rawText1, '标注外部来源使用脚注');
+	check(
+		'用户嵌套链接：每个 rawChar 切片都精确还原对应源码字符',
+		(m1?.rawChars ?? []).every((c) => nested.slice(c.from, c.to) === c.ch),
+		true,
+	);
+	const waiChar = m1?.rawChars[2];
+	const shiChar = m1?.rawChars[6];
+	check('“外”字精确落于 <a ...> 之后而非 <span> 内部', waiChar ? nested.slice(waiChar.from, waiChar.to) : '', '外');
+	check('“外”字偏移在 <a ...> 闭尖括号之后', waiChar && waiChar.from === nested.indexOf('>外部') + 1, true);
+	check('“使”字偏移在 </a></span> 之后', shiChar && shiChar.from === nested.indexOf('使用脚注'), true);
+
+	const sameTag = '<span>外层<span>内层</span>尾部</span>';
+	const m2 = extractRawHtmlTextMap(sameTag, 0);
+	check('同名标签嵌套：匹配外层结束而非内层 </span>', [m2?.widgetEnd, (m2?.rawChars ?? []).map((c) => c.ch).join('')], [sameTag.length, '外层内层尾部']);
+
+	const quotedGt = '<span title="a > b" data-x=\'c > d\'>正文</span>';
+	const m3 = extractRawHtmlTextMap(quotedGt, 0);
+	check('属性引号内的 > 不截断标签扫描', [m3?.openTagEnd, m3?.widgetEnd, (m3?.rawChars ?? []).map((c) => c.ch).join('')], [quotedGt.indexOf('正文'), quotedGt.length, '正文']);
+
+	const entities = '<span>A &gt; B &amp; C</span>';
+	const m4 = extractRawHtmlTextMap(entities, 0);
+	check('HTML 实体解码并保留完整源码区间', (m4?.rawChars ?? []).map((c) => c.ch).join(''), 'A > B & C');
+	const gtSpan = m4?.rawChars[2];
+	const ampSpan = m4?.rawChars[6];
+	check('实体 > 与 & 各自覆盖原始实体跨度', [gtSpan ? entities.slice(gtSpan.from, gtSpan.to) : '', ampSpan ? entities.slice(ampSpan.from, ampSpan.to) : ''], ['&gt;', '&amp;']);
+
+	const wsRaw = extractRawHtmlTextMap('<span>甲  \n  乙</span>', 0);
+	const alignedWs = alignVisibleCharsToRaw('甲 乙*', wsRaw?.rawChars ?? [], wsRaw?.openTagEnd ?? 0);
+	check('空白折叠与 DOM 注入额外字符对齐长度等于 domText.length', alignedWs.length, 4);
+	check('对齐后的映射全部位于标签外部且有序', alignedWs.every((r) => r.from >= 6 && r.to <= 15 && r.from <= r.to), true);
 }
 
 console.log(
