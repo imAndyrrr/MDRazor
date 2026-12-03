@@ -38,7 +38,7 @@ await esbuild.build({
 	logLevel: 'warning',
 });
 
-const { collectFenceRanges, collectHtmlBlockRanges, collectPairedHtmlTags, collectPairedOtherHtmlTags, extractRawHtmlTextMap, alignVisibleCharsToRaw } = await import(pathToFileURL(outfile).href);
+const { collectFenceRanges, collectHtmlBlockRanges, collectPairedHtmlTags, collectPairedOtherHtmlTags, extractRawHtmlTextMap, alignVisibleCharsToRaw, isContiguousHtmlTags } = await import(pathToFileURL(outfile).href);
 
 // ── 参照实现（改写前的原样抄录，仅用于差分对照）─────────────────────────
 
@@ -441,6 +441,20 @@ console.log('⑦ extractRawHtmlTextMap & alignVisibleCharsToRaw 嵌套 HTML 偏�
 	const alignedWs = alignVisibleCharsToRaw('甲 乙*', wsRaw?.rawChars ?? [], wsRaw?.openTagEnd ?? 0);
 	check('空白折叠与 DOM 注入额外字符对齐长度等于 domText.length', alignedWs.length, 4);
 	check('对齐后的映射全部位于标签外部且有序', alignedWs.every((r) => r.from >= 6 && r.to <= 15 && r.from <= r.to), true);
+}
+
+/* ═══ ⑧ isContiguousHtmlTags 连续 HTML 标签判定（输入重定向） ═══ */
+
+console.log('⑧ isContiguousHtmlTags 连续 HTML 标签判定');
+{
+	check('单个开标签（含属性）：true', isContiguousHtmlTags('<sup class="cn">'), true);
+	check('单个闭标签：true', isContiguousHtmlTags('</sup>'), true);
+	check('相邻混合标签（闭+开）：true', isContiguousHtmlTags('</span><sup class="cn">'), true);
+	check('多标签串联且属性引号含 >：true', isContiguousHtmlTags('<u><span><a href="x" title="a > b">'), true);
+	check('空字符串：false', isContiguousHtmlTags(''), false);
+	check('纯文本：false', isContiguousHtmlTags('普通文字'), false);
+	check('标签前有文本或空格：false', isContiguousHtmlTags(' ) <sup class="cn">'), false);
+	check('标签后有正文文本：false', isContiguousHtmlTags('<sup class="cn">记忆'), false);
 }
 
 console.log(

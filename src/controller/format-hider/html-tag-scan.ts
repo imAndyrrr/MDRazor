@@ -627,3 +627,20 @@ export function alignVisibleCharsToRaw(
 	}
 	return result;
 }
+
+/**
+ * 判断字符串是否完全由一个或多个连续的 HTML 开/闭标签构成（支持属性引号内含 `>`）。
+ * 供输入重定向扩展判定浏览器是否把隐藏标签后的插入点错误吸附到了标签之前。
+ */
+export function isContiguousHtmlTags(str: string): boolean {
+	if (str.length === 0) return false;
+	let pos = 0;
+	while (pos < str.length) {
+		if (str[pos] !== '<') return false;
+		if (!INNER_TAG_START_RE.test(str.slice(pos))) return false;
+		const end = scanHtmlTagEnd(str, pos);
+		if (end === -1) return false;
+		pos = end;
+	}
+	return true;
+}
